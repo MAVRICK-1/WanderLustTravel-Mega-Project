@@ -1,8 +1,9 @@
-# CI + GitOps: build images on every push to main that touches the app,
-# push them to GHCR, then commit the new tags into gitops/kustomization.yaml.
-# ArgoCD watches gitops/ and rolls the change out. No cluster credentials
-# live in GitHub: the cluster pulls, CI never pushes to it.
-name: Build and update GitOps manifests
+# CI + GitOps
+# A push to main that changes backend/ or frontend/ builds only the changed
+# component, pushes it to ghcr.io, then commits the new tag into
+# gitops/kustomization.yaml. ArgoCD watches gitops/ and rolls it out.
+# Run it by hand (Actions → "Run workflow") to rebuild both images.
+name: Build images and update GitOps manifests
 
 on:
   push:
@@ -21,11 +22,35 @@ permissions:
   packages: write   # push to ghcr.io
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      components: ${{ steps.pick.outputs.components }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+            frontend:
+              - 'frontend/**'
+      - id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo 'components=["backend","frontend"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'components=${{ steps.filter.outputs.changes }}' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: changes
+    if: needs.changes.outputs.components != '[]'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        component: [backend, frontend]
+        component: ${{ fromJSON(needs.changes.outputs.components) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +73,8 @@ jobs:
           tags: |
             ${{ steps.img.outputs.name }}:${{ github.sha }}
             ${{ steps.img.outputs.name }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha,scope=${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}
 
@@ -60,7 +87,7 @@ jobs:
           exit-code: "0"   # set to "1" to block deploys on critical CVEs
 
   update-manifests:
-    needs: build
+    needs: [changes, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,11 +98,13 @@ jobs:
 
       - name: Point kustomization at the new images
         working-directory: gitops
+        env:
+          COMPONENTS: ${{ needs.changes.outputs.components }}
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          kustomize edit set image \
-            "wanderlust-backend=ghcr.io/${owner}/wanderlust-backend:${GITHUB_SHA}" \
-            "wanderlust-frontend=ghcr.io/${owner}/wanderlust-frontend:${GITHUB_SHA}"
+          for c in $(echo "$COMPONENTS" | jq -r '.[]'); do
+            kustomize edit set image "wanderlust-${c}=ghcr.io/${owner}/wanderlust-${c}:${GITHUB_SHA}"
+          done
           cat kustomization.yaml
 
       - name: Commit and push
@@ -84,8 +113,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add gitops/kustomization.yaml
           if git diff --cached --quiet; then echo "No change"; exit 0; fi
-          git commit -m "gitops: deploy ${GITHUB_SHA::7}"
-          # retry in case main moved while we were building
+          git commit -m "gitops: deploy ${GITHUB_SHA::7} ($(echo '${{ needs.changes.outputs.components }}' | jq -r 'join(", ")'))"
           for i in 1 2 3; do
             git pull --rebase origin main && git push origin HEAD:main && exit 0
             sleep 5
